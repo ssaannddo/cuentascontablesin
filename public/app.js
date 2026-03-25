@@ -1,46 +1,220 @@
 let previewRows = [];
 
 function getConfig(prefix) {
-  return {
+  const config = {
     host: document.getElementById(`${prefix}-host`).value.trim(),
     port: document.getElementById(`${prefix}-port`).value.trim(),
     database: document.getElementById(`${prefix}-database`).value.trim(),
     user: document.getElementById(`${prefix}-user`).value.trim(),
     password: document.getElementById(`${prefix}-password`).value
   };
+
+  const empresaEl = document.getElementById(`${prefix}-empresa`);
+  if (empresaEl) {
+    config.empresa = empresaEl.value.trim();
+  }
+
+  return config;
+}
+
+async function fetchJson(url, options) {
+  const response = await fetch(url, options);
+  const text = await response.text();
+
+  try {
+    return JSON.parse(text);
+  } catch {
+    throw new Error(`HTTP ${response.status} en ${url}. Reinicia el servidor para cargar los cambios nuevos.`);
+  }
+}
+
+function detectarEmpresaDesdeRuta(databasePath) {
+  const valor = String(databasePath || '').trim();
+  const match = valor.match(/EMPRE0*(\d{1,2})(?:\D|$)/i);
+
+  if (!match) {
+    return null;
+  }
+
+  return String(Number(match[1])).padStart(2, '0');
+}
+
+function sincronizarEmpresaDetectada() {
+  const empresaInput = document.getElementById('sae-empresa');
+  const saeDatabase = document.getElementById('sae-database').value.trim();
+  const coiDatabase = document.getElementById('coi-database').value.trim();
+
+  const detectada = detectarEmpresaDesdeRuta(saeDatabase) || detectarEmpresaDesdeRuta(coiDatabase);
+  if (!empresaInput || !detectada) {
+    return null;
+  }
+
+  empresaInput.value = detectada;
+  return detectada;
+}
+
+function setStatus(tipo, message, state) {
+  const statusEl = document.getElementById(`${tipo}-status`);
+  statusEl.textContent = message;
+  statusEl.className = `status ${state}`;
+}
+
+async function seleccionarBase(tipo) {
+  const input = document.getElementById(`${tipo}-database`);
+  const button = document.getElementById(`${tipo}-pick-button`);
+  const originalText = button.textContent;
+
+  button.disabled = true;
+  button.textContent = 'Abriendo explorador...';
+
+  try {
+    const data = await fetchJson('/api/pick-database', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        kind: tipo,
+        currentPath: input.value.trim(),
+        title: tipo === 'coi' ? 'Seleccionar base COI' : 'Seleccionar base SAE'
+      })
+    });
+
+    if (!data.ok) {
+      throw new Error(data.message || 'No se pudo seleccionar el archivo');
+    }
+
+    if (data.cancelled) {
+      return;
+    }
+
+    input.value = data.path || input.value;
+    const empresaDetectada = sincronizarEmpresaDetectada();
+
+    if (tipo === 'coi') {
+      resetAniosCoi('Prueba la conexion COI para cargar los anios');
+      previewRows = [];
+    }
+
+    let message = `Ruta seleccionada. Prueba la conexion ${tipo.toUpperCase()}.`;
+    if (empresaDetectada) {
+      message += ` Empresa detectada: ${empresaDetectada}.`;
+    }
+
+    setStatus(tipo, message, 'pending');
+  } catch (error) {
+    setStatus(tipo, error.message || String(error), 'error');
+  } finally {
+    button.disabled = false;
+    button.textContent = originalText;
+  }
+}
+
+function renderAniosCoi(anios = []) {
+  const select = document.getElementById('anioTabla');
+  select.innerHTML = '';
+
+  if (!anios.length) {
+    select.disabled = true;
+
+    const option = document.createElement('option');
+    option.value = '';
+    option.textContent = 'No se encontraron tablas AUXILIARxx';
+    select.appendChild(option);
+    return;
+  }
+
+  anios.forEach(item => {
+    const option = document.createElement('option');
+    option.value = item.anioTabla;
+    option.textContent = `${item.anioTabla} (${item.tabla})`;
+    select.appendChild(option);
+  });
+
+  select.disabled = false;
+}
+
+function resetAniosCoi(message = 'Primero conecta COI') {
+  const select = document.getElementById('anioTabla');
+  select.innerHTML = '';
+  select.disabled = true;
+
+  const option = document.createElement('option');
+  option.value = '';
+  option.textContent = message;
+  select.appendChild(option);
+}
+
+async function cargarAniosCoi() {
+  const data = await fetchJson('/api/coi-years');
+
+  if (!data.ok) {
+    throw new Error(data.message || 'No se pudieron cargar los anios de COI');
+  }
+
+  renderAniosCoi(data.years || []);
+  return data;
+}
+
+function obtenerAnioSeleccionado() {
+  const anioTabla = document.getElementById('anioTabla').value.trim();
+
+  if (!anioTabla) {
+    throw new Error('Selecciona un anio disponible de COI');
+  }
+
+  return anioTabla;
 }
 
 async function testConexion(tipo) {
   const statusEl = document.getElementById(`${tipo}-status`);
-  statusEl.textContent = 'Probando conexión...';
+  statusEl.textContent = 'Probando conexion...';
   statusEl.className = 'status pending';
 
   try {
     const endpoint = tipo === 'coi' ? '/api/test-coi' : '/api/test-sae';
 
-    const response = await fetch(endpoint, {
+    const data = await fetchJson(endpoint, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify(getConfig(tipo))
     });
 
-    const data = await response.json();
+    if (!data.ok) {
+      if (tipo === 'coi') {
+        resetAniosCoi();
+      }
 
-    if (data.ok) {
-      statusEl.textContent = data.message;
-      statusEl.className = 'status ok';
-    } else {
       statusEl.textContent = data.message;
       statusEl.className = 'status error';
+      return;
     }
+
+    if (tipo === 'coi') {
+      try {
+        const yearsData = await cargarAniosCoi();
+        statusEl.textContent = `${data.message}. Anios detectados: ${yearsData.total}`;
+      } catch (error) {
+        resetAniosCoi('No se pudieron cargar los anios');
+        statusEl.textContent = `${data.message}. ${error.message || String(error)}`;
+        statusEl.className = 'status error';
+        return;
+      }
+    } else {
+      statusEl.textContent = data.message;
+    }
+
+    statusEl.className = 'status ok';
   } catch (error) {
+    if (tipo === 'coi') {
+      resetAniosCoi();
+    }
+
     statusEl.textContent = error.message || String(error);
     statusEl.className = 'status error';
   }
 }
 
 async function generarPreview() {
-  const anioTabla = document.getElementById('anioTabla').value.trim();
+  const anioTabla = obtenerAnioSeleccionado();
   const meta = document.getElementById('preview-meta');
   const raw = document.getElementById('raw-output');
   const container = document.getElementById('tabla-container');
@@ -52,13 +226,11 @@ async function generarPreview() {
   errorContainer.innerHTML = '';
 
   try {
-    const response = await fetch('/api/preview', {
+    const data = await fetchJson('/api/preview', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ anioTabla })
     });
-
-    const data = await response.json();
 
     if (!data.ok) {
       meta.textContent = data.message;
@@ -69,7 +241,7 @@ async function generarPreview() {
     previewRows = data.rows || [];
     const errores = data.errores || [];
     meta.textContent = `Registros procesados: ${data.total} | Errores detectados: ${data.erroresTotal}`;
-    
+
     renderTable(previewRows, container);
     if (errores.length > 0) {
       renderErrorTable(errores, errorContainer);
@@ -94,8 +266,8 @@ function renderErrorTable(errores, container) {
 
   const columns = [
     'TIPO_ERROR',
-    'PÓLIZA',
-    'PERÍODO',
+    'POLIZA',
+    'PERIODO',
     'EJERCICIO',
     'NUM_PART',
     'FOLIO_BUSCADO',
@@ -116,8 +288,8 @@ function renderErrorTable(errores, container) {
 
     const celdas = {
       'TIPO_ERROR': error.tipo,
-      'PÓLIZA': error.NUM_POLIZ,
-      'PERÍODO': error.PERIODO,
+      'POLIZA': error.NUM_POLIZ,
+      'PERIODO': error.PERIODO,
       'EJERCICIO': error.EJERCICIO,
       'NUM_PART': error.NUM_PART,
       'FOLIO_BUSCADO': error.FOLIO_BUSCADO || error.CVE_CLPV_BUSCADA || error.CUENTA_SAE || '-',
@@ -167,7 +339,7 @@ function renderTable(rows, container) {
     'CUENTA_FORMATEADA',
     'ESTATUS',
     'CONCEP_PO'
-    ];
+  ];
 
   const trHead = document.createElement('tr');
   columns.forEach(col => {
@@ -207,7 +379,7 @@ function renderTable(rows, container) {
 }
 
 async function actualizarSeleccionados() {
-  const anioTabla = document.getElementById('anioTabla').value.trim();
+  const anioTabla = obtenerAnioSeleccionado();
   const raw = document.getElementById('raw-output');
   const meta = document.getElementById('preview-meta');
 
@@ -225,13 +397,11 @@ async function actualizarSeleccionados() {
   meta.textContent = 'Actualizando registros seleccionados...';
 
   try {
-    const response = await fetch('/api/update', {
+    const data = await fetchJson('/api/update', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ anioTabla, items: seleccionados })
     });
-
-    const data = await response.json();
 
     if (!data.ok) {
       meta.textContent = data.message;
@@ -239,9 +409,26 @@ async function actualizarSeleccionados() {
       return;
     }
 
-    meta.textContent = `Actualización finalizada. Registros procesados: ${data.total}`;
+    meta.textContent = `Actualizacion finalizada. Registros procesados: ${data.total}`;
     raw.textContent = JSON.stringify(data.rows, null, 2);
   } catch (error) {
     meta.textContent = error.message || String(error);
   }
 }
+
+document.addEventListener('DOMContentLoaded', async () => {
+  const coiDatabaseInput = document.getElementById('coi-database');
+  const saeDatabaseInput = document.getElementById('sae-database');
+
+  coiDatabaseInput.addEventListener('change', sincronizarEmpresaDetectada);
+  coiDatabaseInput.addEventListener('blur', sincronizarEmpresaDetectada);
+  saeDatabaseInput.addEventListener('change', sincronizarEmpresaDetectada);
+  saeDatabaseInput.addEventListener('blur', sincronizarEmpresaDetectada);
+  sincronizarEmpresaDetectada();
+
+  try {
+    await cargarAniosCoi();
+  } catch {
+    resetAniosCoi();
+  }
+});

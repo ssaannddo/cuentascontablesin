@@ -18,6 +18,42 @@ function formatearCuentaContable(cuenta, maxLength = 20) {
   return base.slice(0, length - 1) + '4';
 }
 
+function detectarEmpresaDesdeRuta(databasePath) {
+  const valor = String(databasePath || '').trim();
+  const match = valor.match(/EMPRE0*(\d{1,2})(?:\D|$)/i);
+
+  if (!match) return null;
+
+  return String(Number(match[1])).padStart(2, '0');
+}
+
+function normalizarEmpresaSae(empresa, databasePath) {
+  const detectada = detectarEmpresaDesdeRuta(databasePath);
+  const valor = String(empresa ?? '').trim();
+
+  if (detectada) return detectada;
+  if (!valor) return '03';
+
+  if (!/^\d{1,2}$/.test(valor)) {
+    throw new Error('La empresa SAE debe ser numerica de 1 o 2 digitos. Ejemplo: 3 o 03');
+  }
+
+  return valor.padStart(2, '0');
+}
+
+function obtenerTablasSae(configSae) {
+  const empresa = normalizarEmpresaSae(
+    configSae && configSae.empresa,
+    configSae && configSae.database
+  );
+
+  return {
+    empresa,
+    tablaFacturas: `FACTF${empresa}`,
+    tablaClientes: `CLIE${empresa}`
+  };
+}
+
 async function obtenerLongitudCampo(config, tabla, campo) {
   try {
     const sql = `
@@ -128,12 +164,12 @@ async function obtenerMovimientosIngreso(configCoi, anioTabla) {
   }));
 }
 
-async function buscarFacturasSaeEnBloque(configSae, folios) {
+async function buscarFacturasSaeEnBloque(configSae, tablaFacturas, folios) {
   if (!folios.length) return new Map();
 
   const mapa = new Map();
-  const maxLenCveDoc = (await obtenerLongitudCampo(configSae, 'FACTF03', 'CVE_DOC')) || 0;
-  console.log(`SAE: CVE_DOC max length = ${maxLenCveDoc}`);
+  const maxLenCveDoc = (await obtenerLongitudCampo(configSae, tablaFacturas, 'CVE_DOC')) || 0;
+  console.log(`SAE: ${tablaFacturas}.CVE_DOC max length = ${maxLenCveDoc}`);
   const foliosAjustados = folios.map(f => limitarTexto(f, maxLenCveDoc));
   const maxFolioLen = Math.max(0, ...foliosAjustados.map(f => String(f).length));
   console.log(`SAE: max folio length (post-trunc) = ${maxFolioLen}`);
@@ -144,15 +180,15 @@ async function buscarFacturasSaeEnBloque(configSae, folios) {
 
     const sql = `
       SELECT
-        TRIM(FACTF03.TIP_DOC) AS TIP_DOC,
-        TRIM(FACTF03.CVE_DOC) AS CVE_DOC,
-        TRIM(FACTF03.CVE_CLPV) AS CVE_CLPV,
-        FACTF03.STATUS,
-        FACTF03.FECHA_DOC,
-        FACTF03.CTLPOL,
-        FACTF03.UUID
-      FROM FACTF03
-      WHERE UPPER(TRIM(FACTF03.CVE_DOC)) IN (${placeholders})
+        TRIM(${tablaFacturas}.TIP_DOC) AS TIP_DOC,
+        TRIM(${tablaFacturas}.CVE_DOC) AS CVE_DOC,
+        TRIM(${tablaFacturas}.CVE_CLPV) AS CVE_CLPV,
+        ${tablaFacturas}.STATUS,
+        ${tablaFacturas}.FECHA_DOC,
+        ${tablaFacturas}.CTLPOL,
+        ${tablaFacturas}.UUID
+      FROM ${tablaFacturas}
+      WHERE UPPER(TRIM(${tablaFacturas}.CVE_DOC)) IN (${placeholders})
     `;
 
     let rows;
@@ -160,7 +196,7 @@ async function buscarFacturasSaeEnBloque(configSae, folios) {
       rows = await query(configSae, sql, chunk);
     } catch (error) {
       throw new Error(
-        `Error en buscarFacturasSaeEnBloque (CVE_DOC max ${maxLenCveDoc}): ${error.message || error}`
+        `Error en buscarFacturasSaeEnBloque (${tablaFacturas}.CVE_DOC max ${maxLenCveDoc}): ${error.message || error}`
       );
     }
 
@@ -175,12 +211,12 @@ async function buscarFacturasSaeEnBloque(configSae, folios) {
   return mapa;
 }
 
-async function buscarClientesSaeEnBloque(configSae, clavesCliente) {
+async function buscarClientesSaeEnBloque(configSae, tablaClientes, clavesCliente) {
   if (!clavesCliente.length) return new Map();
 
   const mapa = new Map();
-  const maxLenClave = (await obtenerLongitudCampo(configSae, 'CLIE03', 'CLAVE')) || 0;
-  console.log(`SAE: CLIE03.CLAVE max length = ${maxLenClave}`);
+  const maxLenClave = (await obtenerLongitudCampo(configSae, tablaClientes, 'CLAVE')) || 0;
+  console.log(`SAE: ${tablaClientes}.CLAVE max length = ${maxLenClave}`);
   const clavesAjustadas = clavesCliente.map(c => limitarTexto(c, maxLenClave));
   const maxClaveLen = Math.max(0, ...clavesAjustadas.map(c => String(c).length));
   console.log(`SAE: max clave length (post-trunc) = ${maxClaveLen}`);
@@ -194,7 +230,7 @@ async function buscarClientesSaeEnBloque(configSae, clavesCliente) {
         TRIM(CLAVE) AS CLAVE,
         TRIM(NOMBRE) AS NOMBRE,
         TRIM(CUENTA_CONTABLE) AS CUENTA_CONTABLE
-      FROM CLIE03
+      FROM ${tablaClientes}
       WHERE TRIM(CLAVE) IN (${placeholders})
     `;
 
@@ -203,7 +239,7 @@ async function buscarClientesSaeEnBloque(configSae, clavesCliente) {
       rows = await query(configSae, sql, chunk);
     } catch (error) {
       throw new Error(
-        `Error en buscarClientesSaeEnBloque (CLAVE max ${maxLenClave}): ${error.message || error}`
+        `Error en buscarClientesSaeEnBloque (${tablaClientes}.CLAVE max ${maxLenClave}): ${error.message || error}`
       );
     }
 
@@ -220,8 +256,10 @@ async function buscarClientesSaeEnBloque(configSae, clavesCliente) {
 
 async function generarVistaPreviaIngresos(configCoi, configSae, anioTabla) {
   const tablaAux = obtenerNombreTablaAuxiliar(anioTabla);
+  const { empresa, tablaFacturas, tablaClientes } = obtenerTablasSae(configSae);
   const maxLenNumCta = (await obtenerLongitudCampo(configCoi, tablaAux, 'NUM_CTA')) || 20;
   console.log(`COI: ${tablaAux}.NUM_CTA max length = ${maxLenNumCta}`);
+  console.log(`SAE: empresa seleccionada = ${empresa}`);
 
   const movimientos = await obtenerMovimientosIngreso(configCoi, anioTabla);
 
@@ -242,7 +280,7 @@ async function generarVistaPreviaIngresos(configCoi, configSae, anioTabla) {
   let mapaFacturas = new Map();
   let errorFacturas = null;
   try {
-    mapaFacturas = await buscarFacturasSaeEnBloque(configSae, foliosUnicos);
+    mapaFacturas = await buscarFacturasSaeEnBloque(configSae, tablaFacturas, foliosUnicos);
   } catch (error) {
     errorFacturas = error.message || String(error);
     console.error('Error buscando facturas SAE:', error);
@@ -260,7 +298,7 @@ async function generarVistaPreviaIngresos(configCoi, configSae, anioTabla) {
   let mapaClientes = new Map();
   let errorClientes = null;
   try {
-    mapaClientes = await buscarClientesSaeEnBloque(configSae, clavesClienteUnicas);
+    mapaClientes = await buscarClientesSaeEnBloque(configSae, tablaClientes, clavesClienteUnicas);
   } catch (error) {
     errorClientes = error.message || String(error);
     console.error('Error buscando clientes SAE:', error);
